@@ -1,0 +1,468 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Visión 360</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#0b1620;font-family:system-ui,sans-serif}
+  canvas{display:block;width:100%;height:100%;touch-action:none}
+  #vr{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);padding:14px 28px;font-size:18px;border:0;border-radius:10px;background:#ffd23f;color:#111;font-weight:700;cursor:pointer}
+  #vr:disabled{background:#667;color:#ddd;cursor:default;font-weight:400;font-size:14px;width:min(90%,420px)}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<button id="vr" disabled>Comprobando realidad virtual…</button>
+<script>
+'use strict';
+/* ===== Ajustes que puedes cambiar ===== */
+const CFG = {
+  rondas: 10,
+  tiempoInicial: 5.0,   // segundos que tarda el balón en el nivel 1
+  tiempoPorNivel: 0.6,  // segundos menos por cada nivel
+  nivelMax: 5,
+  distMin: 5, distMax: 9, // distancia de los compañeros (metros)
+  libreMin: 3.5         // ningún rival a menos de esto del compañero libre
+};
+const RAD = Math.PI / 180;
+const canvas = document.getElementById('c');
+const vrButton = document.getElementById('vr');
+const gl = canvas.getContext('webgl', { antialias: true, xrCompatible: true });
+
+/* ===== Matrices ===== */
+function mul(a, b) {
+  const o = new Float32Array(16);
+  for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++)
+    o[c*4+r] = a[r]*b[c*4] + a[4+r]*b[c*4+1] + a[8+r]*b[c*4+2] + a[12+r]*b[c*4+3];
+  return o;
+}
+// traslación * giro en Y * escala
+function model(x, y, z, sx, sy, sz, ry = 0) {
+  const c = Math.cos(ry), s = Math.sin(ry);
+  return new Float32Array([c*sx,0,-s*sx,0, 0,sy,0,0, s*sz,0,c*sz,0, x,y,z,1]);
+}
+function perspective(fovy, aspect, n, f) {
+  const t = 1 / Math.tan(fovy / 2);
+  return new Float32Array([t/aspect,0,0,0, 0,t,0,0, 0,0,(f+n)/(n-f),-1, 0,0,2*f*n/(n-f),0]);
+}
+// vista de la cámara de ordenador (yaw positivo = derecha)
+function desktopView(yaw, pitch, h) {
+  const cy = Math.cos(yaw), sy = Math.sin(yaw), cp = Math.cos(pitch), sp = Math.sin(pitch);
+  const r = [cy, 0, sy], f = [sy*cp, sp, -cy*cp];
+  const u = [r[1]*f[2]-r[2]*f[1], r[2]*f[0]-r[0]*f[2], r[0]*f[1]-r[1]*f[0]];
+  return { r, u, f, m: new Float32Array([r[0],u[0],-f[0],0, r[1],u[1],-f[1],0, r[2],u[2],-f[2],0, -r[1]*h,-u[1]*h,f[1]*h,1]) };
+}
+
+/* ===== WebGL ===== */
+function program(vs, fs) {
+  const p = gl.createProgram();
+  for (const [type, src] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]]) {
+    const s = gl.createShader(type);
+    gl.shaderSource(s, src); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+    gl.attachShader(p, s);
+  }
+  gl.bindAttribLocation(p, 0, 'p'); gl.bindAttribLocation(p, 1, 'n');
+  gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  return p;
+}
+const solid = program(
+  'attribute vec3 p,n;uniform mat4 vp,m;varying float l;void main(){vec3 w=normalize(mat3(m)*n);l=.65+.35*max(dot(w,normalize(vec3(.4,1.,.3))),0.);gl_Position=vp*m*vec4(p,1.);}',
+  'precision mediump float;uniform vec3 col;uniform float flatc;varying float l;void main(){gl_FragColor=vec4(col*mix(l,1.,flatc),1.);}');
+const textured = program(
+  'attribute vec3 p,n;uniform mat4 vp,m;varying vec2 t;void main(){t=n.xy;gl_Position=vp*m*vec4(p,1.);}',
+  'precision mediump float;uniform sampler2D s;varying vec2 t;void main(){gl_FragColor=texture2D(s,t);}');
+const U = {
+  vp: gl.getUniformLocation(solid, 'vp'), m: gl.getUniformLocation(solid, 'm'),
+  col: gl.getUniformLocation(solid, 'col'), flat: gl.getUniformLocation(solid, 'flatc'),
+  tvp: gl.getUniformLocation(textured, 'vp'), tm: gl.getUniformLocation(textured, 'm')
+};
+function mesh(data) { // data: x,y,z, nx,ny,nz
+  const b = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, b);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(data), gl.STATIC_DRAW);
+  return { b, count: data.length / 6 };
+}
+function boxMesh() {
+  const d = [];
+  for (let axis = 0; axis < 3; axis++) for (const s of [-1, 1]) {
+    for (const [a, b] of [[-1,-1],[1,-1],[1,1],[-1,-1],[1,1],[-1,1]]) {
+      const p = [0,0,0], n = [0,0,0];
+      p[axis] = s*.5; p[(axis+1)%3] = a*.5; p[(axis+2)%3] = b*.5; n[axis] = s;
+      d.push(...p, ...n);
+    }
+  }
+  return mesh(d);
+}
+function sphereMesh(N = 16, M = 10) {
+  const d = [], v = (i, j) => {
+    const a = i/N*2*Math.PI, b = j/M*Math.PI;
+    const p = [Math.sin(b)*Math.cos(a), Math.cos(b), Math.sin(b)*Math.sin(a)];
+    d.push(...p, ...p);
+  };
+  for (let i = 0; i < N; i++) for (let j = 0; j < M; j++) {
+    v(i,j); v(i+1,j); v(i+1,j+1); v(i,j); v(i+1,j+1); v(i,j+1);
+  }
+  return mesh(d);
+}
+function cylinderMesh(N = 16) {
+  const d = [];
+  for (let i = 0; i < N; i++) {
+    const a = i/N*2*Math.PI, b = (i+1)/N*2*Math.PI;
+    for (const [t, y] of [[a,0],[b,0],[b,1],[a,0],[b,1],[a,1]])
+      d.push(Math.cos(t), y, Math.sin(t), Math.cos(t), 0, Math.sin(t));
+    d.push(0,1,0,0,1,0, Math.cos(b),1,Math.sin(b),0,1,0, Math.cos(a),1,Math.sin(a),0,1,0);
+  }
+  return mesh(d);
+}
+const BOX = boxMesh(), SPHERE = sphereMesh(), CYL = cylinderMesh();
+const QUAD = mesh([-.5,-.5,0, 0,1,0,  .5,-.5,0, 1,1,0,  .5,.5,0, 1,0,0,
+                   -.5,-.5,0, 0,1,0,  .5,.5,0, 1,0,0,  -.5,.5,0, 0,0,0]);
+function bind(me) {
+  gl.bindBuffer(gl.ARRAY_BUFFER, me.b);
+  gl.enableVertexAttribArray(0); gl.enableVertexAttribArray(1);
+  gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 24, 0);
+  gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 24, 12);
+}
+function draw(me, m, col, flat = 0) {
+  bind(me);
+  gl.uniformMatrix4fv(U.m, false, m); gl.uniform3fv(U.col, col); gl.uniform1f(U.flat, flat);
+  gl.drawArrays(gl.TRIANGLES, 0, me.count);
+}
+
+/* ===== Panel de texto ===== */
+const panel = document.createElement('canvas');
+panel.width = 1024; panel.height = 512;
+const ctx = panel.getContext('2d');
+const tex = gl.createTexture();
+gl.bindTexture(gl.TEXTURE_2D, tex);
+for (const [k, v] of [[gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE], [gl.TEXTURE_MIN_FILTER, gl.LINEAR]])
+  gl.texParameteri(gl.TEXTURE_2D, k, v);
+function showText(title, lines, color = '#ffd23f') {
+  ctx.fillStyle = '#0b1620'; ctx.fillRect(0, 0, 1024, 512);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = color; ctx.font = 'bold 72px sans-serif';
+  ctx.fillText(title, 512, 100, 980);
+  ctx.fillStyle = '#fff'; ctx.font = '46px sans-serif';
+  lines.forEach((t, i) => ctx.fillText(t, 512, 190 + i*66, 980));
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, panel);
+  game.text = title;
+}
+
+/* ===== Sonido ===== */
+let audio = null;
+function beep(freq, dur = .15) {
+  try {
+    audio = audio || new AudioContext();
+    audio.resume();
+    const o = audio.createOscillator(), g = audio.createGain();
+    o.frequency.value = freq;
+    g.gain.setValueAtTime(.15, audio.currentTime);
+    g.gain.exponentialRampToValueAtTime(.001, audio.currentTime + dur);
+    o.connect(g).connect(audio.destination);
+    o.start(); o.stop(audio.currentTime + dur);
+  } catch (e) { /* sin sonido */ }
+}
+
+/* ===== Juego ===== */
+const game = {
+  state: 'menu', level: 1, round: 0, hits: 0, history: [],
+  players: [], passer: null, centre: [0, 0], base: 0,
+  t0: 0, dur: 5, scans: 0, looking: false, choice: null, hover: null, text: '',
+  head: { x: 0, z: 0, yaw: 0 }
+};
+const wrap = a => Math.atan2(Math.sin(a), Math.cos(a));
+const rand = (a, b) => a + Math.random()*(b - a);
+const dist = (a, b) => Math.hypot(a.x - b.x, a.z - b.z);
+const now = () => performance.now() / 1000;
+
+// Genera una jugada en coordenadas relativas: tú en (0,0), el pasador delante (-Z)
+function generate(level) {
+  const nMates = 3 + Math.floor((level - 1) / 2);
+  const nExtra = Math.max(0, level - 2);
+  const at = (ang, r, team) => ({ x: Math.sin(ang)*r, z: -Math.cos(ang)*r, team });
+  for (let attempt = 0; attempt < 500; attempt++) {
+    const angles = [];
+    for (let i = 0; i < 300 && angles.length < nMates; i++) {
+      const a = rand(30, 330)*RAD;
+      if (angles.every(b => Math.abs(wrap(a - b)) > 45*RAD)) angles.push(a);
+    }
+    if (angles.length < nMates) continue;
+    const mates = angles.map(a => at(a, rand(CFG.distMin, CFG.distMax), 'mate'));
+    const free = mates[Math.floor(Math.random()*nMates)];
+    free.free = true;
+    const all = [...mates];
+    const fits = p => dist(p, free) >= CFG.libreMin && all.every(q => dist(p, q) >= .9) && Math.hypot(p.x, p.z) > 2.5;
+    let ok = true;
+    for (const m of mates) {
+      if (m === free) continue;
+      let placed = false;
+      for (let i = 0; i < 60 && !placed; i++) {
+        const a = rand(0, 2*Math.PI), r = rand(1.0, 1.4);
+        const p = { x: m.x + Math.cos(a)*r, z: m.z + Math.sin(a)*r, team: 'rival' };
+        if (fits(p)) { all.push(p); placed = true; }
+      }
+      ok = ok && placed;
+    }
+    for (let k = 0; ok && k < nExtra; k++) {
+      for (let i = 0; i < 60; i++) {
+        const p = at(rand(30, 330)*RAD, rand(4, 11), 'rival');
+        if (fits(p) && mates.every(m => dist(p, m) > 2)) { all.push(p); break; }
+      }
+    }
+    if (ok) return all;
+  }
+  throw new Error('No se pudo generar la jugada');
+}
+function toWorld(p) {
+  const c = Math.cos(game.base), s = Math.sin(game.base);
+  return { ...p, x: game.centre[0] + p.x*c - p.z*s, z: game.centre[1] + p.x*s + p.z*c };
+}
+function startRound() {
+  game.base = game.head.yaw;
+  game.centre = [game.head.x, game.head.z];
+  game.players = generate(game.level).map(toWorld);
+  game.passer = toWorld({ x: 0, z: -8, team: 'mate' });
+  game.dur = CFG.tiempoInicial - CFG.tiempoPorNivel*(game.level - 1);
+  game.t0 = now(); game.scans = 0; game.looking = false; game.choice = null; game.hover = null;
+  game.state = 'scan';
+  showText('¡Mira a tu alrededor!', []);
+  beep(520);
+}
+function menu() {
+  game.state = 'menu'; game.round = 0; game.hits = 0; game.level = 1; game.history = []; game.players = [];
+  showText('VISIÓN 360', [
+    'El balón viene hacia ti. Antes de que llegue,',
+    'busca al compañero AZUL que está LIBRE.',
+    'Los rivales son los ROJOS.',
+    'Cuando todos se vuelvan grises, apúntale.',
+    'Pulsa el gatillo (o haz clic) para empezar']);
+}
+// ray: { o:[x,y,z], d:[x,y,z] }. Devuelve el compañero o rival apuntado
+function pick(ray) {
+  let best = null, bestAng = 10*RAD;
+  const yaw = Math.atan2(ray.d[0], -ray.d[2]);
+  for (const p of game.players) {
+    const dx = p.x - ray.o[0], dz = p.z - ray.o[2], h = Math.hypot(dx, dz);
+    const err = Math.abs(wrap(Math.atan2(dx, -dz) - yaw));
+    const y = ray.o[1] + ray.d[1] / Math.max(Math.hypot(ray.d[0], ray.d[2]), 1e-6) * h;
+    if (err < bestAng && y > -1 && y < 3.5) { best = p; bestAng = err; }
+  }
+  return best;
+}
+function trigger(ray) {
+  if (game.state === 'menu') return startRound();
+  if (game.state === 'summary') return now() - game.t0 < 1 ? undefined : menu();
+  if (game.state === 'result') {
+    if (now() - game.t0 < .5) return;
+    if (game.round >= CFG.rondas) {
+      const avg = k => game.history.reduce((s, h) => s + h[k], 0) / game.history.length;
+      game.state = 'summary'; game.players = []; game.t0 = now();
+      return showText('Resumen', [
+        `Aciertos: ${game.hits} de ${CFG.rondas}`,
+        `Tiempo medio de decisión: ${avg('time').toFixed(1)} s`,
+        `Miradas atrás por jugada: ${avg('scans').toFixed(1)}`,
+        '', 'Gatillo para volver al inicio']);
+    }
+    return startRound();
+  }
+  if (game.state !== 'answer' || !ray) return;
+  const p = pick(ray);
+  if (!p) return; // no apuntaba a nadie
+  const time = now() - game.t0, hit = !!p.free;
+  game.choice = p; game.round++; if (hit) game.hits++;
+  game.history.push({ hit, time, scans: game.scans });
+  game.level = Math.max(1, Math.min(CFG.nivelMax, game.level + (hit ? 1 : -1)));
+  game.state = 'result'; game.t0 = now();
+  beep(hit ? 880 : 180, .35);
+  showText(hit ? '¡Bien visto!' : (p.team === 'rival' ? 'Era un rival' : 'Estaba marcado'), [
+    `Decisión: ${time.toFixed(1)} s   Miradas atrás: ${game.scans}`,
+    `Ronda ${game.round} de ${CFG.rondas}   Aciertos: ${game.hits}`,
+    'El libre tiene el aro amarillo', '',
+    'Gatillo para continuar'], hit ? '#5ee67a' : '#ff6b5e');
+}
+function update() {
+  if (game.state !== 'scan') return;
+  const rel = Math.abs(wrap(game.head.yaw - game.base));
+  if (!game.looking && rel > 75*RAD) { game.looking = true; game.scans++; }
+  if (game.looking && rel < 35*RAD) game.looking = false;
+  if (now() - game.t0 >= game.dur) {
+    game.state = 'answer'; game.t0 = now();
+    showText('¿Quién estaba libre?', ['Apúntale y pulsa el gatillo']);
+    beep(700);
+  }
+}
+
+/* ===== Dibujo ===== */
+const C = {
+  grass: [.16,.45,.2], grass2: [.18,.5,.23], line: [.92,.95,.92], mate: [.1,.35,.95], rival: [.9,.12,.1],
+  grey: [.55,.57,.6], skin: [.85,.65,.5], dark: [.08,.09,.12], yellow: [1,.82,.2], white: [.97,.97,.97]
+};
+function drawPlayer(p, col, head) {
+  draw(CYL, model(p.x - .11, 0, p.z, .08, .75, .08), C.dark);
+  draw(CYL, model(p.x + .11, 0, p.z, .08, .75, .08), C.dark);
+  draw(CYL, model(p.x, .75, p.z, .27, .7, .27), col);
+  draw(SPHERE, model(p.x, 1.64, p.z, .17, .17, .17), head);
+}
+function ring(p, col) {
+  for (let i = 0; i < 24; i++) {
+    const a = i/24*2*Math.PI;
+    draw(BOX, model(p.x + Math.cos(a)*.75, .03, p.z + Math.sin(a)*.75, .08, .03, .22, -a), col, 1);
+  }
+}
+function scene(vp, ray) {
+  gl.useProgram(solid);
+  gl.uniformMatrix4fv(U.vp, false, vp);
+  const [cx, cz] = game.centre;
+  draw(BOX, model(0, -.06, 0, 80, .1, 80), C.grass, 1);
+  for (let i = -9; i <= 9; i += 2) draw(BOX, model(0, -.055, i*4, 80, .1, 4), C.grass2, 1);
+  for (let i = 0; i < 48; i++) { // círculo central
+    const a = i/48*2*Math.PI;
+    draw(BOX, model(cx + Math.cos(a)*3, .005, cz + Math.sin(a)*3, .07, .01, .4, -a), C.line, 1);
+  }
+  for (const s of [-1, 1]) {
+    draw(BOX, model(s*14, .005, 0, .1, .01, 44), C.line, 1);
+    draw(BOX, model(0, .005, s*22, 28, .01, .1), C.line, 1);
+    for (const x of [-3.66, 3.66]) draw(BOX, model(x, 1.22, s*22, .12, 2.44, .12), C.white);
+    draw(BOX, model(0, 2.44, s*22, 7.44, .12, .12), C.white);
+  }
+  const hidden = game.state === 'answer';
+  for (const p of game.players) {
+    let col = hidden ? C.grey : C[p.team];
+    if (hidden && p === game.hover) col = C.yellow;
+    drawPlayer(p, col, hidden ? col : C.skin);
+    if (game.state === 'result' && p.free) ring(p, C.yellow);
+    if (game.state === 'result' && p === game.choice && !p.free) ring(p, C.dark);
+  }
+  if (game.state === 'scan') {
+    drawPlayer(game.passer, C.mate, C.skin);
+    const k = Math.min(1, (now() - game.t0) / game.dur) * .94;
+    const x = game.passer.x + (cx - game.passer.x)*k, z = game.passer.z + (cz - game.passer.z)*k;
+    draw(SPHERE, model(x, .16, z, .16, .16, .16), C.white);
+    draw(SPHERE, model(x, .16, z, .165, .05, .165, k*30), C.dark);
+  }
+  if (ray) { // puntero
+    for (let i = 1; i <= 24; i++) {
+      const t = i*.25;
+      draw(SPHERE, model(ray.o[0] + ray.d[0]*t, ray.o[1] + ray.d[1]*t, ray.o[2] + ray.d[2]*t, .008, .008, .008), C.yellow, 1);
+    }
+  }
+  if (game.state !== 'scan') {
+    gl.useProgram(textured);
+    gl.uniformMatrix4fv(U.tvp, false, vp);
+    // tras responder, el panel aparece hacia donde has apuntado
+    const c = (game.state === 'result' || game.state === 'summary') && game.choice;
+    const b = c ? Math.atan2(c.x - cx, cz - c.z) : game.base;
+    bind(QUAD);
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.uniformMatrix4fv(U.tm, false, model(cx + Math.sin(b)*4, 2.7, cz - Math.cos(b)*4, 2.8, 1.4, 1, -b));
+    gl.drawArrays(gl.TRIANGLES, 0, QUAD.count);
+  }
+}
+function clear() {
+  gl.enable(gl.DEPTH_TEST);
+  gl.clearColor(.45, .68, .9, 1);
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+}
+
+/* ===== Modo ordenador ===== */
+const cam = { yaw: 0, pitch: 0 };
+let session = null, drag = null, rafId = 0;
+function desktopFrame() {
+  if (session) return;
+  const w = Math.round(canvas.clientWidth * devicePixelRatio), h = Math.round(canvas.clientHeight * devicePixelRatio);
+  if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+  game.head = { x: 0, z: 0, yaw: cam.yaw };
+  update();
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  gl.viewport(0, 0, w, h); clear();
+  scene(mul(perspective(75*RAD, w/h, .05, 100), desktopView(cam.yaw, cam.pitch, 1.6).m));
+  rafId = requestAnimationFrame(desktopFrame);
+}
+function mouseRay(e) {
+  const v = desktopView(cam.yaw, cam.pitch, 1.6), t = Math.tan(37.5*RAD);
+  const nx = (e.clientX / innerWidth*2 - 1) * t * innerWidth/innerHeight;
+  const ny = (1 - e.clientY / innerHeight*2) * t;
+  const d = [0,1,2].map(i => v.f[i] + v.r[i]*nx + v.u[i]*ny), n = Math.hypot(...d);
+  return { o: [0, 1.6, 0], d: d.map(x => x/n) };
+}
+canvas.addEventListener('pointerdown', e => { drag = { x: e.clientX, y: e.clientY, moved: 0 }; canvas.setPointerCapture(e.pointerId); });
+canvas.addEventListener('pointermove', e => {
+  if (drag) {
+    const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+    drag.moved += Math.abs(dx) + Math.abs(dy); drag.x = e.clientX; drag.y = e.clientY;
+    cam.yaw = wrap(cam.yaw - dx*.005);
+    cam.pitch = Math.max(-1.2, Math.min(1.2, cam.pitch + dy*.004));
+  }
+  game.hover = game.state === 'answer' ? pick(mouseRay(e)) : null;
+});
+canvas.addEventListener('pointerup', e => { if (drag && drag.moved < 8) trigger(mouseRay(e)); drag = null; });
+canvas.addEventListener('pointercancel', () => { drag = null; });
+
+/* ===== Modo gafas ===== */
+let refSpace = null, floorOffset = 0, lastRay = null;
+function rayFrom(frame, source) {
+  const pose = frame.getPose(source.targetRaySpace, refSpace);
+  if (!pose) return null;
+  const m = pose.transform.matrix;
+  return { o: [m[12], m[13] + floorOffset, m[14]], d: [-m[8], -m[9], -m[10]] };
+}
+function xrFrame(time, frame) {
+  const s = frame.session;
+  s.requestAnimationFrame(xrFrame);
+  const pose = frame.getViewerPose(refSpace);
+  if (!pose) return;
+  const m = pose.transform.matrix;
+  // si miras casi en vertical se conserva el último giro
+  if (Math.hypot(m[8], m[10]) > .3) game.head.yaw = Math.atan2(-m[8], m[10]);
+  game.head.x = m[12]; game.head.z = m[14];
+  update();
+  const sources = Array.from(s.inputSources);
+  const src = sources.find(i => i.handedness === 'right') || sources[0];
+  lastRay = src ? rayFrom(frame, src) : null;
+  game.hover = game.state === 'answer' && lastRay ? pick(lastRay) : null;
+  const layer = s.renderState.baseLayer;
+  gl.bindFramebuffer(gl.FRAMEBUFFER, layer.framebuffer);
+  clear();
+  for (const view of pose.views) {
+    const vp = layer.getViewport(view);
+    gl.viewport(vp.x, vp.y, vp.width, vp.height);
+    // el suelo está en y=0; floorOffset corrige si no hay referencia de suelo
+    const v = mul(view.transform.inverse.matrix, model(0, -floorOffset, 0, 1, 1, 1));
+    scene(mul(view.projectionMatrix, v), game.state === 'scan' ? null : lastRay);
+  }
+}
+async function enterVR() {
+  try {
+    const s = await navigator.xr.requestSession('immersive-vr', { optionalFeatures: ['local-floor'] });
+    session = s;
+    s.addEventListener('end', () => { session = null; menu(); vrButton.hidden = false; cancelAnimationFrame(rafId); rafId = requestAnimationFrame(desktopFrame); });
+    s.addEventListener('select', e => trigger(rayFrom(e.frame, e.inputSource)));
+    await gl.makeXRCompatible();
+    s.updateRenderState({ baseLayer: new XRWebGLLayer(s, gl) });
+    try { refSpace = await s.requestReferenceSpace('local-floor'); floorOffset = 0; }
+    catch (e) { refSpace = await s.requestReferenceSpace('local'); floorOffset = 1.6; }
+    vrButton.hidden = true;
+    menu();
+    s.requestAnimationFrame(xrFrame);
+  } catch (e) {
+    if (session) session.end();
+    vrButton.textContent = 'No se pudo entrar en VR. Tocar para reintentar';
+    console.error(e);
+  }
+}
+vrButton.addEventListener('click', enterVR);
+(async () => {
+  let ok = false;
+  try { ok = !!navigator.xr && await navigator.xr.isSessionSupported('immersive-vr'); } catch (e) { /* no disponible */ }
+  vrButton.disabled = !ok;
+  vrButton.textContent = ok ? 'Entrar en realidad virtual' : 'Sin VR aquí: arrastra para mirar y haz clic para jugar';
+})();
+menu();
+rafId = requestAnimationFrame(desktopFrame);
+</script>
+</body>
+</html>
